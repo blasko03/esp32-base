@@ -17,3 +17,4 @@ dependencies:
   esp-idf-lib/ds18x20: '*'
   esp-idf-lib/bmp280: '*'
   espressif/led_strip: '*'
+  espressif/cjson: '^1.7'

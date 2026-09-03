@@ -7,6 +7,7 @@
    CONDITIONS OF ANY KIND, either express or implied.
 */
 #include <string.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -179,4 +180,53 @@ void init_wifi(void)
 
     ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
     wifi_init_sta();
+}
+
+esp_err_t wifi_scan(wifi_ap_record_t **out_aps, uint16_t *out_count, bool show_hidden)
+{
+    if (out_aps == NULL || out_count == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_aps = NULL;
+    *out_count = 0;
+
+    wifi_scan_config_t config = {
+        .show_hidden = show_hidden,
+    };
+    esp_err_t err = esp_wifi_scan_start(&config, true);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    uint16_t num = 0;
+    err = esp_wifi_scan_get_ap_num(&num);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_scan_get_ap_num failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "Found %d APs", num);
+
+    if (num == 0) {
+        return ESP_OK;
+    }
+
+    wifi_ap_record_t *list = (wifi_ap_record_t *)malloc(num * sizeof(wifi_ap_record_t));
+    if (list == NULL) {
+        ESP_LOGE(TAG, "malloc for scan list failed");
+        return ESP_ERR_NO_MEM;
+    }
+    memset(list, 0, num * sizeof(wifi_ap_record_t));
+
+    uint16_t count = num;
+    err = esp_wifi_scan_get_ap_records(&count, list);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_scan_get_ap_records failed: %s", esp_err_to_name(err));
+        free(list);
+        return err;
+    }
+
+    *out_aps = list;
+    *out_count = count;
+    return ESP_OK;
 }
