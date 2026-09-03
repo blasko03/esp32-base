@@ -105,12 +105,18 @@ static esp_err_t wifi_connect_handler(httpd_req_t *req)
         return send_json_error(req, "500 Internal Server Error", "connect_failed");
     }
 
-    return send_json_ok(req, ssid_copy);
+    esp_err_t r = send_json_ok(req, ssid_copy);
+    // Best effort: take down the setup AP now that STA is provisioned.
+    // The client already has its response at this point.
+    if (wifi_close_setup_ap() != ESP_OK) {
+        ESP_LOGW(TAG, "failed to close setup AP");
+    }
+    return r;
 }
 
 const httpd_uri_t wifi_connect_uri = {
     .uri      = "/wifi/connect",
-    .method   = HTTP_POST,
+    .method   = HTTP_PUT,
     .handler  = wifi_connect_handler,
     .user_ctx = NULL
 };

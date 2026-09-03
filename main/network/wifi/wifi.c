@@ -1,10 +1,12 @@
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "nvs_flash.h"
 
 #include "lwip/err.h"
@@ -12,6 +14,14 @@
 
 
 #define WIFI_MAXIMUM_RETRY  5
+
+/* Open setup AP for provisioning when no STA profile is stored.
+ * APSTA (not pure AP) is used so wifi_scan() and POST /wifi/connect
+ * work without any mode switch while unprovisioned.
+ */
+#define WIFI_SETUP_AP_SSID_PREFIX "ESP32-Setup"
+#define WIFI_SETUP_AP_CHANNEL     1
+#define WIFI_SETUP_AP_MAX_CONN    4
 
 /* FreeRTOS event group to signal when we are connected*/
 static EventGroupHandle_t s_wifi_event_group;
@@ -33,6 +43,17 @@ static bool wifi_sta_is_configured(void)
         return false;
     }
     return cfg.sta.ssid[0] != '\0';
+}
+
+static void wifi_build_setup_ssid(char *out, size_t out_len)
+{
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        snprintf(out, out_len, "%s", WIFI_SETUP_AP_SSID_PREFIX);
+        return;
+    }
+    snprintf(out, out_len, "%s-%02X%02X%02X",
+             WIFI_SETUP_AP_SSID_PREFIX, mac[3], mac[4], mac[5]);
 }
 
 
@@ -66,43 +87,14 @@ static void event_handler(void* arg, esp_event_base_t event_base,
     }
 }
 
-void wifi_init_sta(void)
+static void wifi_start_sta(void)
 {
-    s_wifi_event_group = xEventGroupCreate();
-
-    ESP_ERROR_CHECK(esp_netif_init());
-
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    esp_event_handler_instance_t instance_any_id;
-    esp_event_handler_instance_t instance_got_ip;
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &event_handler,
-                                                        NULL,
-                                                        &instance_any_id));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
-                                                        IP_EVENT_STA_GOT_IP,
-                                                        &event_handler,
-                                                        NULL,
-                                                        &instance_got_ip));
-
-    // NOTE: no esp_wifi_set_config() here on purpose, so a profile stored
-    // in NVS flash by POST /wifi/connect survives reboot. The STA_START
-    // event handler connects only when a stored SSID exists.
+    // NOTE: no esp_wifi_set_config(WIFI_IF_STA) here on purpose, so a
+    // profile stored in NVS flash by POST /wifi/connect survives reboot.
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA) );
-    ESP_ERROR_CHECK(esp_wifi_start() );
+    ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "wifi_init_sta finished.");
-
-    if (!wifi_sta_is_configured()) {
-        ESP_LOGI(TAG, "no stored WiFi config, skipping connect");
-        return;
-    }
+    ESP_LOGI(TAG, "wifi_init finished (STA).");
 
     /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or connection failed for the maximum
      * number of re-tries (WIFI_FAIL_BIT). The bits are set by event_handler() (see above) */
@@ -129,6 +121,64 @@ void wifi_init_sta(void)
     }
 }
 
+static void wifi_start_ap(void)
+{
+    // No stored profile: open setup AP for provisioning. APSTA keeps the
+    // STA interface alive so /wifi/scan and /wifi/connect work as usual.
+    char ap_ssid[32];
+    wifi_build_setup_ssid(ap_ssid, sizeof(ap_ssid));
+
+    wifi_config_t wifi_config = {
+        .ap = {
+            .channel = WIFI_SETUP_AP_CHANNEL,
+            .max_connection = WIFI_SETUP_AP_MAX_CONN,
+            .authmode = WIFI_AUTH_OPEN,
+            .ssid_len = strlen(ap_ssid)
+        }
+    };
+    strncpy((char *)wifi_config.ap.ssid, ap_ssid, sizeof(wifi_config.ap.ssid) - 1);
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA) );
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config) );
+    ESP_ERROR_CHECK(esp_wifi_start() );
+
+    ESP_LOGI(TAG, "wifi_init finished (setup AP).");
+    ESP_LOGI(TAG, "setup AP started SSID:%s, open http://192.168.4.1 to provision", ap_ssid);
+}
+
+void wifi_init(void)
+{
+    s_wifi_event_group = xEventGroupCreate();
+
+    ESP_ERROR_CHECK(esp_netif_init());
+
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+    esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    esp_event_handler_instance_t instance_any_id;
+    esp_event_handler_instance_t instance_got_ip;
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
+                                                        ESP_EVENT_ANY_ID,
+                                                        &event_handler,
+                                                        NULL,
+                                                        &instance_any_id));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
+                                                        IP_EVENT_STA_GOT_IP,
+                                                        &event_handler,
+                                                        NULL,
+                                                        &instance_got_ip));
+
+    if (wifi_sta_is_configured()) {
+        wifi_start_sta();
+    } else {
+        wifi_start_ap();
+    }
+}
+
 void init_wifi(void)
 {
     //Initialize NVS
@@ -145,8 +195,8 @@ void init_wifi(void)
         esp_log_level_set("wifi", CONFIG_LOG_MAXIMUM_LEVEL);
     }
 
-    ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
-    wifi_init_sta();
+    ESP_LOGI(TAG, "starting WiFi");
+    wifi_init();
 }
 
 esp_err_t wifi_scan(wifi_ap_record_t **out_aps, uint16_t *out_count, bool show_hidden){
@@ -213,17 +263,16 @@ esp_err_t wifi_connect(const char *ssid, const char *password, uint32_t timeout_
         password = "";
     }
 
-    wifi_config_t cfg;
-    esp_err_t err = esp_wifi_get_config(WIFI_IF_STA, &cfg);
-    if (err != ESP_OK) {
-        memset(&cfg, 0, sizeof(cfg));
-    }
-    memset(cfg.sta.ssid, 0, sizeof(cfg.sta.ssid));
-    memset(cfg.sta.password, 0, sizeof(cfg.sta.password));
-    strncpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid) - 1);
-    strncpy((char *)cfg.sta.password, password, sizeof(cfg.sta.password) - 1);
-    // Accept any authmode; OPEN is the weakest threshold.
-    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    wifi_sta_config_t sta = {
+        // Accept any authmode; OPEN is the weakest threshold.
+        .threshold.authmode = WIFI_AUTH_OPEN,
+    };
+    strncpy((char *)sta.ssid, ssid, sizeof(sta.ssid) - 1);
+    strncpy((char *)sta.password, password, sizeof(sta.password) - 1);
+
+    wifi_config_t cfg = {
+        .sta = sta,
+    };
 
     xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
     s_retry_num = 0;
@@ -231,7 +280,7 @@ esp_err_t wifi_connect(const char *ssid, const char *password, uint32_t timeout_
     // Drop current connection (if any) before applying the new profile.
     esp_wifi_disconnect();
 
-    err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_config failed: %s", esp_err_to_name(err));
         return err;
@@ -259,4 +308,35 @@ esp_err_t wifi_connect(const char *ssid, const char *password, uint32_t timeout_
     }
     ESP_LOGI(TAG, "connect to SSID:%s timed out", ssid);
     return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t wifi_close_setup_ap(void)
+{
+    wifi_mode_t mode;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (mode == WIFI_MODE_STA) {
+        return ESP_OK;
+    }
+    ESP_LOGI(TAG, "closing setup AP, switching to STA-only");
+    err = esp_wifi_stop();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_stop failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_mode failed: %s", esp_err_to_name(err));
+        esp_wifi_start();
+        return err;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    // STA_START auto-connects to the stored profile.
+    return ESP_OK;
 }
