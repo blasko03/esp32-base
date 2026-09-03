@@ -3,6 +3,7 @@
 #include "cJSON.h"
 #include "api/http.h"
 #include "api/handlers/wifi/scan.h"
+#include "api/handlers/wifi/connect.h"
 
 static const char *TAG = "HTTP_SERVER";
 
@@ -52,6 +53,7 @@ httpd_handle_t start_api_http_server() {
     if (httpd_start(&server, &config) == ESP_OK) {
         httpd_register_uri_handler(server, &root_uri);
         httpd_register_uri_handler(server, &wifi_scan_uri);
+        httpd_register_uri_handler(server, &wifi_connect_uri);
         return server;
     }
 
